@@ -887,10 +887,25 @@ fn o_opens_the_original_and_marks_it_read() {
     h.key("o");
     assert!(h.calls.contains(&Effect::OpenInBrowser {
         url: "https://example.com/1".into(),
-        then: AfterOpen::MarkRead { index: 0 }
+        then: AfterOpen::MarkRead { load: h.app.latest_load, index: 0, id: 1 }
     }));
     assert_eq!(h.toast(), Some("Opened in browser"));
     assert_eq!(h.app.current().unwrap().status, EntryStatus::Read);
+}
+
+#[test]
+fn a_delayed_browser_open_cannot_mark_an_article_in_the_replacement_queue() {
+    let mut h = Harness::new(items(3));
+    h.open(false);
+    let mut effects = h.app.action(Action::OpenOriginal);
+    let opened = h.exec(effects.pop().unwrap()).unwrap();
+    h.key("j");
+    h.key("s");
+    assert_eq!(h.app.current().unwrap().id, 3);
+
+    let effects = h.app.apply(opened);
+    assert!(effects.is_empty());
+    assert_eq!(h.app.current().unwrap().status, EntryStatus::Unread);
 }
 
 #[test]
