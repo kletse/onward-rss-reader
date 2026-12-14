@@ -584,15 +584,50 @@ impl Client {
         if past > 0 {
             query.push((if order == Order::OldestFirst { "ot" } else { "nt" }, past.to_string()));
         }
+        if status == EntryStatus::Read && matches!(sel, Selection::Feed { .. } | Selection::Category { .. }) {
+            return self.filtered_history(sel, query, limit).await;
+        }
         let refs = self.item_ids(&query).await.map_err(|e| no_labels(sel, e))?;
         let ids = refs.readable_ids()?;
         let total = i64::try_from(ids.len()).unwrap_or(i64::MAX) + i64::from(refs.next().is_some());
         let mut entries = self.contents(&ids[..ids.len().min(limit)]).await?;
-        // Miniflux ignores `it` on a feed and lists its unread items too.
         if sel != Selection::Starred {
             entries.retain(|e| e.status == status);
         }
         Ok(EntryPage { total, entries })
+    }
+
+    /// Miniflux can ignore `it` on a feed. Fill the page with read entries across ID listings, and look one
+    /// read entry ahead so an unread stretch doesn't look like the end of history.
+    async fn filtered_history(
+        &self,
+        sel: Selection,
+        mut query: Vec<(&str, String)>,
+        limit: usize,
+    ) -> Result<EntryPage, Error> {
+        let mut entries = Vec::new();
+        let mut continuations = std::collections::HashSet::new();
+        for _ in 0..MAX_ID_PAGES {
+            let refs = self.item_ids(&query).await.map_err(|e| no_labels(sel, e))?;
+            let next = refs.next();
+            let ids = refs.readable_ids()?;
+            for batch in ids.chunks(BATCH) {
+                entries.extend(self.contents(batch).await?.into_iter().filter(|e| e.status == EntryStatus::Read));
+                if entries.len() > limit {
+                    entries.truncate(limit);
+                    return Ok(EntryPage { total: i64::try_from(limit + 1).unwrap_or(i64::MAX), entries });
+                }
+            }
+            let Some(next) = next else {
+                return Ok(EntryPage { total: i64::try_from(entries.len()).unwrap_or(i64::MAX), entries });
+            };
+            if !continuations.insert(next.clone()) {
+                return Err(Error::unexpected("The server repeated a page of feed history"));
+            }
+            query.retain(|(key, _)| *key != "c");
+            query.push(("c", next));
+        }
+        Err(Error::unexpected("The server returned too many pages to find the next read entries"))
     }
 
     /// A page of the items matching `query`, read and unread, in every feed, in the server's order. FreshRSS
@@ -1180,6 +1215,42 @@ mod tests {
         // Item 5 isn't read after all (Miniflux ignores `it` on a feed): left out.
         assert_eq!(page.entries.iter().map(|e| e.id).collect::<Vec<_>>(), [4]);
         assert_eq!(page.total, 2);
+    }
+
+    #[tokio::test]
+    async fn feed_history_skips_an_unread_listing_and_counts_only_read_entries() {
+        let server = MockServer::start().await;
+        logged_in(&server).await;
+        subscriptions(&server).await;
+        let ids = (3..=52).rev().collect::<Vec<_>>();
+        let mut items = ids.iter().map(|&id| item(id, id * 1_000_000, false)).collect::<Vec<_>>();
+        items.extend([item(2, 2_000_000, true), item(1, 1_000_000, true)]);
+        Mock::given(method("GET"))
+            .and(path("/reader/api/0/stream/items/ids"))
+            .and(query_param_is_missing("c"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(refs(&ids, Some("older"))))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/reader/api/0/stream/items/ids"))
+            .and(query_param("c", "older"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(refs(&[2, 1], None)))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/reader/api/0/stream/items/contents"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "items": items })))
+            .mount(&server)
+            .await;
+        let c = client(&server);
+        let sel = Selection::Feed { id: stream_id("feed/http://x.example/rss") };
+        let page = c.entries(sel, EntryStatus::Read, Order::NewestFirst, 0, 1).await.unwrap();
+        assert_eq!(page.total, 2);
+        assert_eq!(page.entries.iter().map(|e| e.id).collect::<Vec<_>>(), [2]);
+
+        let page = c.entries(sel, EntryStatus::Read, Order::NewestFirst, 0, 50).await.unwrap();
+        assert_eq!(page.total, 2);
+        assert_eq!(page.entries.iter().map(|e| e.id).collect::<Vec<_>>(), [2, 1]);
     }
 
     #[tokio::test]
