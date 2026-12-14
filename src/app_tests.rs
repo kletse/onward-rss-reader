@@ -216,15 +216,15 @@ impl Harness {
                     Outcome::Page { load, arrivals: false, result }
                 })
             }
-            Effect::CountRow { selection, label } => {
+            Effect::CountRow { account, selection, label } => {
                 let newest = self.fake.unread_ids().into_iter().max().unwrap_or(0);
                 let count = i64::try_from(self.fake.unread_up_to(newest).len()).unwrap();
-                Some(Outcome::RowCounted { selection, label, result: Ok((newest, count)) })
+                Some(Outcome::RowCounted { account, selection, label, result: Ok((0, newest, count)) })
             }
-            Effect::MarkRowRead { selection, label, up_to } => {
+            Effect::MarkRowRead { account, selection, label, up_to, .. } => {
                 let ids = self.fake.unread_up_to(up_to);
                 self.fake.mark(&ids, EntryStatus::Read);
-                Some(Outcome::RowMarkedRead { selection, label, up_to, result: Ok(()) })
+                Some(Outcome::RowMarkedRead { account, selection, label, up_to, result: Ok(()) })
             }
             Effect::SetStatus { ids, status, revert, announce } => {
                 let result = match self.fail_next_status.take() {
@@ -2197,6 +2197,21 @@ fn shift_a_in_the_picker_asks_then_marks_the_row_read() {
     assert_eq!(h.toast(), Some("Marked “All unread” read"));
     assert_eq!(h.app.overlay(), Overlay::Picker);
     assert_eq!(h.calls.iter().filter(|c| **c == Effect::FeedCounts).count(), counts_before + 1);
+}
+
+#[test]
+fn a_delayed_picker_count_cannot_open_a_confirmation_after_switching_servers() {
+    let mut h = Harness::new(items(3));
+    h.open(false);
+    h.key("p");
+    let mut effects = h.app.action(Action::MarkAllRead);
+    let counted = h.exec(effects.pop().unwrap()).unwrap();
+
+    h.key(",");
+    h.submit(SettingsValues { miniflux_url: "https://other.example.com".into(), ..SettingsValues::default() });
+    assert!(h.picker_loaded());
+    assert!(h.app.apply(counted).is_empty());
+    assert_eq!(h.app.overlay(), Overlay::Picker);
 }
 
 #[test]
