@@ -299,9 +299,21 @@ pub struct SettingsForm {
 /// Puts an optimistic status change back if the server turns it down.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Revert {
-    pub index: usize,
     pub id: i64,
     pub before: EntryStatus,
+    serial: u64,
+}
+
+struct StatusWrite {
+    revert: Revert,
+    sent: EntryStatus,
+    queued: Option<(EntryStatus, bool)>,
+}
+
+impl StatusWrite {
+    fn desired(&self) -> EntryStatus {
+        self.queued.map_or(self.sent, |(status, _)| status)
+    }
 }
 
 /// What the open queue holds.
@@ -620,6 +632,8 @@ pub struct App {
     loading_more: bool,
     /// Kept across selections: the server stores the fetched text, so a reloaded entry no longer has the feed's.
     versions: HashMap<i64, Versions>,
+    status_writes: HashMap<i64, StatusWrite>,
+    status_serial: u64,
 
     // ---- The picker ----
     picker_list: PickerList,
@@ -690,6 +704,8 @@ impl App {
             busy: false,
             loading_more: false,
             versions: HashMap::new(),
+            status_writes: HashMap::new(),
+            status_serial: 0,
             picker_list: PickerList::Loading,
             picker_cursor: 0,
             picker_mode: Mode::Unread,
@@ -1000,6 +1016,7 @@ impl App {
     fn clear_queue(&mut self) {
         self.new_load();
         self.versions.clear();
+        self.status_writes.clear();
         self.loading = false;
         self.opened = None;
         self.reset_queue(String::new());
@@ -1056,7 +1073,12 @@ impl App {
         // Search results page by offset, and each page asks for the one after everything loaded.
         let skipped = if self.searching() { self.queue.len() } else { 0 };
         let merged = paging::merge_page(&self.queue, page, skipped);
-        self.queue.extend(merged.fresh);
+        self.queue.extend(merged.fresh.into_iter().map(|mut entry| {
+            if let Some(write) = self.status_writes.get(&entry.id) {
+                entry.status = write.desired();
+            }
+            entry
+        }));
         self.has_more = merged.more;
         self.total = merged.total;
     }
@@ -1149,25 +1171,56 @@ impl App {
         if entry.status == status {
             return;
         }
-        let revert = Revert { index, id: entry.id, before: entry.status };
-        entry.status = status; // optimistic
-        fx.push(Effect::SetStatus { ids: vec![revert.id], status, revert: Some(revert), announce });
+        let (id, before) = (entry.id, entry.status);
+        entry.status = status;
+        if let Some(write) = self.status_writes.get_mut(&id) {
+            write.queued = Some((status, announce));
+        } else {
+            self.send_status(id, before, status, announce, fx);
+        }
     }
 
-    fn status_set(&mut self, status: EntryStatus, revert: Option<Revert>, announce: bool, result: Result<(), String>) {
+    fn send_status(&mut self, id: i64, before: EntryStatus, status: EntryStatus, announce: bool, fx: &mut Vec<Effect>) {
+        self.status_serial += 1;
+        let revert = Revert { id, before, serial: self.status_serial };
+        self.status_writes.insert(id, StatusWrite { revert, sent: status, queued: None });
+        fx.push(Effect::SetStatus { ids: vec![id], status, revert: Some(revert), announce });
+    }
+
+    fn status_set(
+        &mut self,
+        status: EntryStatus,
+        revert: Option<Revert>,
+        announce: bool,
+        result: Result<(), String>,
+        fx: &mut Vec<Effect>,
+    ) {
+        if let Some(revert) = revert {
+            let Some(write) = self.status_writes.get(&revert.id) else { return };
+            if write.revert != revert {
+                return;
+            }
+            let queued = write.queued;
+            self.status_writes.remove(&revert.id);
+            let confirmed = if result.is_ok() { status } else { revert.before };
+            if let Some((wanted, announce)) = queued {
+                if wanted != confirmed || result.is_err() {
+                    self.send_status(revert.id, confirmed, wanted, announce, fx);
+                } else if announce {
+                    self.toast_info(format!("Marked {}", status_name(wanted)));
+                }
+                return;
+            }
+            if result.is_err()
+                && let Some(entry) = self.queue.iter_mut().find(|entry| entry.id == revert.id)
+            {
+                entry.status = confirmed;
+            }
+        }
         match result {
             Ok(()) if announce => self.toast_info(format!("Marked {}", status_name(status))),
             Ok(()) => {}
-            Err(message) => {
-                self.toast_error(message);
-                // Roll back, unless another selection was opened meanwhile.
-                if let Some(r) = revert
-                    && let Some(entry) = self.queue.get_mut(r.index)
-                    && entry.id == r.id
-                {
-                    entry.status = r.before;
-                }
-            }
+            Err(message) => self.toast_error(message),
         }
     }
 
@@ -2269,6 +2322,7 @@ impl App {
         fresh.latest_load = self.latest_load + 1;
         fresh.latest_probe = self.latest_probe + 1;
         fresh.toast_serial = self.toast_serial;
+        fresh.status_serial = self.status_serial;
         *self = fresh;
         self.overlay = Overlay::Onboarding;
         self.go_to_step(Step::Connect, 0);
@@ -2502,7 +2556,7 @@ impl App {
             Outcome::Opened { load, result } => self.opened(load, result),
             Outcome::Page { load, arrivals, result } => self.page_loaded(load, arrivals, result),
             Outcome::StatusSet { status, revert, announce, result } => {
-                self.status_set(status, revert, announce, result);
+                self.status_set(status, revert, announce, result, &mut fx);
             }
             Outcome::StarredSet { index, id, starred, result } => self.starred_set(index, id, starred, result),
             Outcome::ContentFetched { index, id, result } => self.content_fetched(index, id, result),
