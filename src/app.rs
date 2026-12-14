@@ -338,7 +338,9 @@ pub enum AfterOpen {
     Nothing,
     /// `o`: say so, and mark the article read.
     MarkRead {
+        load: u64,
         index: usize,
+        id: i64,
     },
 }
 
@@ -1252,7 +1254,10 @@ impl App {
     fn open_original(&mut self, fx: &mut Vec<Effect>) {
         if let Some(entry) = self.current() {
             let url = entry.url.clone();
-            fx.push(Effect::OpenInBrowser { url, then: AfterOpen::MarkRead { index: self.index } });
+            fx.push(Effect::OpenInBrowser {
+                url,
+                then: AfterOpen::MarkRead { load: self.latest_load, index: self.index, id: entry.id },
+            });
         }
     }
 
@@ -1268,9 +1273,11 @@ impl App {
         match (result, then) {
             (Err(message), _) => self.toast_error(message),
             (Ok(()), AfterOpen::Nothing) => {}
-            (Ok(()), AfterOpen::MarkRead { index }) => {
+            (Ok(()), AfterOpen::MarkRead { load, index, id }) => {
                 self.toast_info("Opened in browser");
-                self.set_status(index, EntryStatus::Read, false, fx);
+                if load == self.latest_load && self.queue.get(index).is_some_and(|entry| entry.id == id) {
+                    self.set_status(index, EntryStatus::Read, false, fx);
+                }
             }
         }
     }
