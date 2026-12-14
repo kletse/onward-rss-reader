@@ -412,11 +412,14 @@ pub enum Effect {
     },
     /// Shift+A in the picker: the row's newest unread id, and how many are unread up to it.
     CountRow {
+        account: u64,
         selection: Selection,
         label: String,
     },
     /// Marks the row's unread items read, up to the newest one there was when it was counted.
     MarkRowRead {
+        account: u64,
+        session: u64,
         selection: Selection,
         label: String,
         up_to: i64,
@@ -522,13 +525,15 @@ pub enum Outcome {
         load: u64,
         result: Result<(), String>,
     },
-    /// The newest unread id, and the unread count up to it.
+    /// The server session, newest unread id, and the unread count up to it.
     RowCounted {
+        account: u64,
         selection: Selection,
         label: String,
-        result: Result<(i64, i64), String>,
+        result: Result<(u64, i64, i64), String>,
     },
     RowMarkedRead {
+        account: u64,
         selection: Selection,
         label: String,
         up_to: i64,
@@ -584,7 +589,7 @@ pub struct KeyPress {
 #[derive(Debug, Clone)]
 enum Pending {
     MarkAll { load: u64, selection: Selection, up_to: i64, later: Vec<i64> },
-    MarkRow { selection: Selection, label: String, up_to: i64 },
+    MarkRow { account: u64, session: u64, selection: Selection, label: String, up_to: i64 },
 }
 
 /// Both versions of an article whose full text was fetched this session, so `f` can switch back.
@@ -625,6 +630,7 @@ pub struct App {
     picker_list: PickerList,
     picker_cursor: usize,
     picker_mode: Mode,
+    account: u64,
 
     // ---- Overlays and messages ----
     overlay: Overlay,
@@ -693,6 +699,7 @@ impl App {
             picker_list: PickerList::Loading,
             picker_cursor: 0,
             picker_mode: Mode::Unread,
+            account: 0,
             overlay: Overlay::None,
             before_help: Overlay::None,
             before_confirm: Overlay::None,
@@ -1447,18 +1454,26 @@ impl App {
         } else if self.picker_mode == Mode::History {
             self.toast_info("These are read already. Press h for unread items.");
         } else {
-            fx.push(Effect::CountRow { selection: item.selection, label: item.label });
+            fx.push(Effect::CountRow { account: self.account, selection: item.selection, label: item.label });
         }
     }
 
-    fn row_counted(&mut self, selection: Selection, label: String, result: Result<(i64, i64), String>) {
+    fn row_counted(
+        &mut self,
+        account: u64,
+        selection: Selection,
+        label: String,
+        result: Result<(u64, i64, i64), String>,
+    ) {
+        if account != self.account {
+            return;
+        }
         match result {
             Err(message) => self.toast_error(message),
-            Ok((_, 0)) => self.toast_info(format!("Nothing unread in “{label}”")),
-            // Unless you've left the picker meanwhile.
-            Ok((up_to, count)) if self.overlay == Overlay::Picker => {
+            Ok((_, _, 0)) => self.toast_info(format!("Nothing unread in “{label}”")),
+            Ok((session, up_to, count)) if self.overlay == Overlay::Picker => {
                 let question = format!("Mark all {count} unread items in “{label}” as read?");
-                self.confirm(question, Pending::MarkRow { selection, label, up_to });
+                self.confirm(question, Pending::MarkRow { account, session, selection, label, up_to });
             }
             Ok(_) => {}
         }
@@ -1725,8 +1740,8 @@ impl App {
             Some(Pending::MarkAll { load, selection, up_to, later }) if yes => {
                 fx.push(Effect::MarkAllRead { load, selection, up_to, later });
             }
-            Some(Pending::MarkRow { selection, label, up_to }) if yes => {
-                fx.push(Effect::MarkRowRead { selection, label, up_to });
+            Some(Pending::MarkRow { account, session, selection, label, up_to }) if yes && account == self.account => {
+                fx.push(Effect::MarkRowRead { account, session, selection, label, up_to });
             }
             _ => {}
         }
@@ -1758,6 +1773,7 @@ impl App {
         let in_window = std::mem::take(&mut self.settings_window_open);
         self.shown_link = None;
         if let Some(saved) = saved {
+            self.account += 1;
             self.readeck = saved.status.readeck;
             self.capabilities = saved.status.capabilities;
             self.announce_saved(&saved, first_run);
@@ -2267,6 +2283,7 @@ impl App {
         let mut fresh = App::new(prefs, self.mac);
         fresh.settings_in_window = self.settings_in_window;
         fresh.latest_load = self.latest_load + 1;
+        fresh.account = self.account + 1;
         fresh.latest_probe = self.latest_probe + 1;
         fresh.toast_serial = self.toast_serial;
         *self = fresh;
@@ -2519,9 +2536,13 @@ impl App {
                 self.unread_counted(load, selection, up_to, later, result);
             }
             Outcome::MarkedAllRead { load, result } => self.marked_all_read(load, result, &mut fx),
-            Outcome::RowCounted { selection, label, result } => self.row_counted(selection, label, result),
-            Outcome::RowMarkedRead { selection, label, up_to, result } => {
-                self.row_marked_read(selection, &label, up_to, result, &mut fx);
+            Outcome::RowCounted { account, selection, label, result } => {
+                self.row_counted(account, selection, label, result);
+            }
+            Outcome::RowMarkedRead { account, selection, label, up_to, result } => {
+                if account == self.account {
+                    self.row_marked_read(selection, &label, up_to, result, &mut fx);
+                }
             }
             Outcome::SettingsLoaded { values, problem } => {
                 if self.in_settings() || self.settings_window_open {

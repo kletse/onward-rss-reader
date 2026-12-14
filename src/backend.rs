@@ -34,7 +34,7 @@ pub struct Backend {
     problem: RwLock<Option<String>>,
     /// The client for the configured server, made on first use and kept: a Google Reader client remembers its
     /// login and which stream each feed id stands for. A new config drops it.
-    server: Mutex<Option<Arc<Server>>>,
+    server: Mutex<ServerSession>,
     http: reqwest::Client,
     /// See `detection_client`.
     detection: reqwest::Client,
@@ -46,6 +46,14 @@ pub struct Backend {
     /// The demo's starred articles, which `*` changes in memory.
     stars: demo::Stars,
 }
+
+#[derive(Default)]
+struct ServerSession {
+    generation: u64,
+    client: Option<Arc<Server>>,
+}
+
+const ROW_SERVER_CHANGED: &str = "The feed server changed. Check the unread count again.";
 
 /// Settings that passed the checks, ready to save.
 struct Checked {
@@ -135,7 +143,7 @@ impl Backend {
             config_path,
             config: RwLock::new(config),
             problem: RwLock::new(problem),
-            server: Mutex::new(None),
+            server: Mutex::new(ServerSession::default()),
             http,
             detection: detection_client(),
             #[cfg(feature = "tui")]
@@ -151,9 +159,11 @@ impl Backend {
     }
 
     fn set_config(&self, cfg: config::Config) {
+        let mut session = self.server.lock().unwrap_or_else(|e| e.into_inner());
         *self.config.write().unwrap_or_else(|e| e.into_inner()) = cfg;
         *self.problem.write().unwrap_or_else(|e| e.into_inner()) = None;
-        *self.server.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        session.generation += 1;
+        session.client = None;
     }
 
     /// Sample data, and nothing is saved, prefs included.
@@ -163,8 +173,10 @@ impl Backend {
 
     /// In or out of the samples, which leaves nothing of the other side: no client made for a server, no stars.
     fn set_demo(&self, on: bool) {
+        let mut session = self.server.lock().unwrap_or_else(|e| e.into_inner());
         self.demo.store(on, Ordering::Release);
-        *self.server.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        session.generation += 1;
+        session.client = None;
         self.stars.reset();
     }
 
@@ -209,16 +221,20 @@ impl Backend {
 
     /// The configured server's client, the same one each time until the config changes.
     fn server(&self) -> Result<Arc<Server>, Error> {
+        let mut session = self.server.lock().unwrap_or_else(|e| e.into_inner());
+        self.session_client(&mut session)
+    }
+
+    fn session_client(&self, session: &mut ServerSession) -> Result<Arc<Server>, Error> {
+        if let Some(server) = &session.client {
+            return Ok(Arc::clone(server));
+        }
         let cfg = self.config();
         if !cfg.is_complete() {
             return Err(Error::Setup("The feed server is not set up yet".into()));
         }
-        let mut kept = self.server.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(server) = &*kept {
-            return Ok(Arc::clone(server));
-        }
         let server = Arc::new(self.client_for(&cfg)?);
-        *kept = Some(Arc::clone(&server));
+        session.client = Some(Arc::clone(&server));
         Ok(server)
     }
 
@@ -307,15 +323,33 @@ impl Backend {
         self.server()?.search(query, offset, limit).await
     }
 
-    /// The selection's newest unread id, and how many are unread up to it.
-    async fn count_row(&self, sel: Selection) -> Result<(i64, i64), Error> {
-        let newest = self.newest_unread_id(sel).await?;
-        let count = if self.demo() {
-            demo::unread_count(sel, newest, &self.stars)
-        } else {
-            self.server()?.unread_count(sel, newest).await?
+    /// Both reads use the same client. The write must also use this server session.
+    async fn count_row(&self, sel: Selection) -> Result<(u64, i64, i64), Error> {
+        let (generation, client) = {
+            let mut session = self.server.lock().unwrap_or_else(|e| e.into_inner());
+            if self.demo() {
+                let newest = demo::newest_unread_id(sel, &self.stars);
+                return Ok((session.generation, newest, demo::unread_count(sel, newest, &self.stars)));
+            }
+            (session.generation, self.session_client(&mut session)?)
         };
-        Ok((newest, count))
+        let newest = client.newest_unread_id(sel).await?;
+        Ok((generation, newest, client.unread_count(sel, newest).await?))
+    }
+
+    async fn mark_row_read(&self, generation: u64, sel: Selection, up_to: i64) -> Result<(), Error> {
+        let client = {
+            let mut session = self.server.lock().unwrap_or_else(|e| e.into_inner());
+            if session.generation != generation {
+                return Err(Error::Refused(ROW_SERVER_CHANGED.into()));
+            }
+            if self.demo() {
+                demo::mark_read_up_to(sel, up_to, &self.stars);
+                return Ok(());
+            }
+            self.session_client(&mut session)?
+        };
+        client.mark_read_up_to(sel, up_to).await.map(|_| ())
     }
 
     async fn newest_unread_id(&self, sel: Selection) -> Result<i64, Error> {
@@ -458,20 +492,12 @@ impl Backend {
                 };
                 Outcome::MarkedAllRead { load, result: result.map_err(msg) }
             }
-            Effect::CountRow { selection, label } => {
-                Outcome::RowCounted { selection, label, result: self.count_row(selection).await.map_err(msg) }
+            Effect::CountRow { account, selection, label } => {
+                Outcome::RowCounted { account, selection, label, result: self.count_row(selection).await.map_err(msg) }
             }
-            Effect::MarkRowRead { selection, label, up_to } => {
-                let result = if self.demo() {
-                    demo::mark_read_up_to(selection, up_to, &self.stars);
-                    Ok(())
-                } else {
-                    match self.server() {
-                        Ok(client) => client.mark_read_up_to(selection, up_to).await.map(|_| ()),
-                        Err(e) => Err(e),
-                    }
-                };
-                Outcome::RowMarkedRead { selection, label, up_to, result: result.map_err(msg) }
+            Effect::MarkRowRead { account, session, selection, label, up_to } => {
+                let result = self.mark_row_read(session, selection, up_to).await;
+                Outcome::RowMarkedRead { account, selection, label, up_to, result: result.map_err(msg) }
             }
             Effect::LoadSettings => Outcome::SettingsLoaded {
                 values: self.settings(),
@@ -550,6 +576,17 @@ pub fn open_in_browser(url: &str) -> Result<(), Error> {
 mod tests {
     use super::*;
     use crate::app::SettingsValuesBox;
+
+    #[tokio::test]
+    async fn a_picker_write_rejects_a_count_from_an_earlier_server_session() {
+        let backend = Backend::unconfigured(true);
+        let (generation, newest, count) = backend.count_row(Selection::All).await.unwrap();
+        assert!(count > 0);
+        backend.set_config(config::Config::default());
+        let error = backend.mark_row_read(generation, Selection::All, newest).await.unwrap_err();
+        assert_eq!(error.message(), ROW_SERVER_CHANGED);
+        assert_eq!(backend.count_row(Selection::All).await.unwrap().2, count);
+    }
 
     #[test]
     fn only_web_and_mail_links_are_openable() {
@@ -690,10 +727,10 @@ mod tests {
         assert_ne!(demo::feed_counts(&backend.stars), before);
         backend.set_config(complete());
         backend.server().unwrap();
-        assert!(backend.server.lock().unwrap().is_some());
+        assert!(backend.server.lock().unwrap().client.is_some());
         backend.run(Effect::UseSamples(false)).await;
         assert!(!backend.demo());
-        assert!(backend.server.lock().unwrap().is_none(), "the client mustn't outlive the switch");
+        assert!(backend.server.lock().unwrap().client.is_none(), "the client mustn't outlive the switch");
         assert_eq!(demo::feed_counts(&backend.stars), before, "the stars are back as they were");
     }
 
