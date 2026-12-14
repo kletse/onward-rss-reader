@@ -1119,6 +1119,37 @@ fn esc_cancels_settings() {
 }
 
 #[test]
+fn settings_escape_and_cancel_wait_for_a_save_to_finish() {
+    let mut h = first_second();
+    h.key(",");
+    let effects = h.app.submit_settings(SettingsValues::default());
+    h.key("Escape");
+    assert!(h.app.cancel_settings().is_empty());
+    assert_eq!(h.app.overlay(), Overlay::Settings);
+    assert!(h.app.submit_settings(SettingsValues::default()).is_empty());
+    h.run(effects);
+    assert!(h.picker_loaded());
+}
+
+#[test]
+fn reopening_the_settings_window_does_not_allow_a_second_save() {
+    let mut h = first_second();
+    h.app.use_settings_window();
+    h.key(",");
+    let effects = h.app.submit_settings(SettingsValues::default());
+    assert!(h.app.cancel_settings().is_empty());
+    h.key(",");
+    assert!(h.app.settings().unwrap().checking);
+    assert!(h.app.submit_settings(SettingsValues::default()).is_empty());
+
+    h.save_result = Err(SaveFailed { message: "Failed to connect".into(), login_rejected: false });
+    h.run(effects);
+    assert!(!h.app.settings().unwrap().checking);
+    assert_eq!(h.app.settings().unwrap().error, "Failed to connect");
+    assert!(!h.app.submit_settings(SettingsValues::default()).is_empty());
+}
+
+#[test]
 fn keys_typed_into_the_settings_form_are_not_shortcuts() {
     let mut h = first_second();
     h.key(",");

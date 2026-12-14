@@ -146,6 +146,7 @@ Item {
             Button {
                 ui: s.ui
                 text: "Cancel"
+                enabled: !s.model.settingsChecking
                 onClicked: s.model.cancelSettings()
             }
             Button {
