@@ -505,6 +505,23 @@ fn marking_all_read_marks_what_was_unread_when_the_selection_was_opened_not_what
 }
 
 #[test]
+fn repeated_mark_all_waits_for_one_count_and_escape_dismisses_the_confirmation() {
+    let mut h = Harness::new(items(3));
+    h.open(false);
+    let press = KeyPress { key: "A".into(), shift: true, ..KeyPress::default() };
+    let (_, mut effects) = h.app.key(&press);
+    assert!(h.app.key(&press).1.is_empty());
+
+    let counted = h.exec(effects.pop().unwrap()).unwrap();
+    assert!(h.app.apply(counted).is_empty());
+    assert_eq!(h.app.overlay(), Overlay::Confirm);
+    assert!(h.app.action(Action::MarkAllRead).is_empty());
+    h.key("Escape");
+    assert_eq!(h.app.overlay(), Overlay::None);
+    assert!(matches!(h.app.key(&press).1.as_slice(), [Effect::CountUnread { .. }]));
+}
+
+#[test]
 fn marking_all_read_also_marks_a_later_item_that_a_page_did_load() {
     let mut h = Harness::new(items(PAGE_I64 + 5));
     h.open(false);

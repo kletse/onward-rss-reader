@@ -636,6 +636,7 @@ pub struct App {
     viewer: Option<Viewer>,
     confirm_text: String,
     pending: Option<Pending>,
+    counting_unread: bool,
     toast: Option<Toast>,
     toast_serial: u64,
     readeck: bool,
@@ -701,6 +702,7 @@ impl App {
             viewer: None,
             confirm_text: String::new(),
             pending: None,
+            counting_unread: false,
             toast: None,
             toast_serial: 0,
             readeck: false,
@@ -990,6 +992,7 @@ impl App {
     /// Forgets the loads in flight: their answers change nothing now, and they no longer hold up new ones.
     fn new_load(&mut self) -> u64 {
         self.latest_load += 1;
+        self.counting_unread = false;
         self.loading_more = false;
         self.checking = false;
         self.awaited_search = None;
@@ -1366,7 +1369,7 @@ impl App {
     /// stays true even after reading elsewhere.
     fn mark_all_read(&mut self, fx: &mut Vec<Effect>) {
         // The dialog would still be up over the search results, and go on to mark the list before them.
-        if self.awaited_search.is_some() {
+        if self.awaited_search.is_some() || self.counting_unread || self.overlay == Overlay::Confirm {
             return;
         }
         let selection = match &self.opened {
@@ -1387,6 +1390,7 @@ impl App {
         let up_to = self.newest_at_open;
         let later =
             self.queue.iter().filter(|e| e.status == EntryStatus::Unread && e.id > up_to).map(|e| e.id).collect();
+        self.counting_unread = true;
         fx.push(Effect::CountUnread { load: self.latest_load, selection, up_to, later });
     }
 
@@ -1398,16 +1402,17 @@ impl App {
         later: Vec<i64>,
         result: Result<i64, String>,
     ) {
+        if load != self.latest_load || !std::mem::take(&mut self.counting_unread) || self.overlay == Overlay::Confirm {
+            return;
+        }
         let count = match result {
             Ok(count) => count + i64::try_from(later.len()).unwrap_or(0),
             Err(message) => {
-                if load == self.latest_load {
-                    self.toast_error(message);
-                }
+                self.toast_error(message);
                 return;
             }
         };
-        if count == 0 || load != self.latest_load {
+        if count == 0 {
             return;
         }
         let question = format!("Mark all {count} unread items in “{}” as read?", self.selection_label);
