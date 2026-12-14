@@ -607,15 +607,22 @@ impl Client {
     ) -> Result<EntryPage, Error> {
         let mut entries = Vec::new();
         let mut continuations = std::collections::HashSet::new();
+        let mut listed = 0;
+        let mut filtered_here = false;
         for _ in 0..MAX_ID_PAGES {
             let refs = self.item_ids(&query).await.map_err(|e| no_labels(sel, e))?;
             let next = refs.next();
             let ids = refs.readable_ids()?;
+            listed += ids.len();
             for batch in ids.chunks(BATCH) {
+                let before = entries.len();
                 entries.extend(self.contents(batch).await?.into_iter().filter(|e| e.status == EntryStatus::Read));
+                filtered_here |= entries.len() - before < batch.len();
                 if entries.len() > limit {
+                    // When the server's filter works, the ID listing still gives the usual estimate.
+                    let total = if filtered_here { entries.len() } else { listed + usize::from(next.is_some()) };
                     entries.truncate(limit);
-                    return Ok(EntryPage { total: i64::try_from(limit + 1).unwrap_or(i64::MAX), entries });
+                    return Ok(EntryPage { total: i64::try_from(total).unwrap_or(i64::MAX), entries });
                 }
             }
             let Some(next) = next else {
@@ -1251,6 +1258,20 @@ mod tests {
         let page = c.entries(sel, EntryStatus::Read, Order::NewestFirst, 0, 50).await.unwrap();
         assert_eq!(page.total, 2);
         assert_eq!(page.entries.iter().map(|e| e.id).collect::<Vec<_>>(), [2, 1]);
+    }
+
+    #[tokio::test]
+    async fn feed_history_keeps_the_count_when_the_server_filters_the_ids() {
+        let server = MockServer::start().await;
+        subscriptions(&server).await;
+        let ids = (1..=120).rev().collect::<Vec<_>>();
+        let items = ids.iter().map(|&id| item(id, id * 1_000_000, true)).collect::<Vec<_>>();
+        lists(&server, refs(&ids, None)["itemRefs"].clone(), json!(items)).await;
+        let c = client(&server);
+        let sel = Selection::Feed { id: stream_id("feed/http://x.example/rss") };
+        let page = c.entries(sel, EntryStatus::Read, Order::NewestFirst, 0, 50).await.unwrap();
+        assert_eq!(page.total, 120);
+        assert_eq!(page.entries.len(), 50);
     }
 
     #[tokio::test]
