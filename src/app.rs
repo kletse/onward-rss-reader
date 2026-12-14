@@ -642,6 +642,7 @@ pub struct App {
     /// See `Status::capabilities`.
     capabilities: Capabilities,
     settings: Option<SettingsForm>,
+    saving_settings: bool,
     /// The form lives in a window of its own: it takes no keys and doesn't replace the article.
     settings_in_window: bool,
     settings_window_open: bool,
@@ -706,6 +707,7 @@ impl App {
             readeck: false,
             capabilities: Capabilities::EVERYTHING,
             settings: None,
+            saving_settings: false,
             settings_in_window: false,
             settings_window_open: false,
             step: Step::Welcome,
@@ -1821,9 +1823,10 @@ impl App {
     /// The backend checks both servers before anything is written.
     fn save_values(&mut self, mut values: SettingsValues) -> Vec<Effect> {
         let Some(form) = self.settings.as_mut() else { return Vec::new() };
-        if form.checking {
+        if self.saving_settings || form.checking {
             return Vec::new();
         }
+        self.saving_settings = true;
         form.error.clear();
         form.checking = true;
         values.miniflux_password.clear();
@@ -1834,7 +1837,7 @@ impl App {
     /// The form's Cancel button: Esc.
     pub fn cancel_settings(&mut self) -> Vec<Effect> {
         let mut fx = Vec::new();
-        if self.overlay == Overlay::Settings || self.settings_window_open {
+        if (self.overlay == Overlay::Settings && !self.saving_settings) || self.settings_window_open {
             self.close_settings(None, &mut fx);
         }
         fx
@@ -2316,7 +2319,7 @@ impl App {
             Overlay::Onboarding => return self.onboarding_key(press, fx),
             Overlay::Settings => {
                 if key == "Escape" {
-                    self.close_settings(None, fx);
+                    fx.extend(self.cancel_settings());
                     return true;
                 }
                 return false;
@@ -2526,14 +2529,23 @@ impl App {
             Outcome::SettingsLoaded { values, problem } => {
                 if self.in_settings() || self.settings_window_open {
                     let refill = 0;
-                    self.settings =
-                        Some(SettingsForm { values, problem, error: String::new(), checking: false, refill });
+                    self.settings = Some(SettingsForm {
+                        values,
+                        problem,
+                        error: String::new(),
+                        checking: self.saving_settings,
+                        refill,
+                    });
                 }
             }
-            Outcome::SettingsSaved(result) => match result {
-                Ok(saved) => self.close_settings(Some(saved), &mut fx),
-                Err(message) => self.save_failed(message),
-            },
+            Outcome::SettingsSaved(result) => {
+                self.saving_settings = false;
+                match result {
+                    Ok(saved) => self.close_settings(Some(saved), &mut fx),
+                    Err(failed) if self.settings.is_none() => self.toast_error(failed.message),
+                    Err(failed) => self.save_failed(failed),
+                }
+            }
             Outcome::Probed { probe, found } => {
                 if probe == self.latest_probe {
                     self.probed(found);
