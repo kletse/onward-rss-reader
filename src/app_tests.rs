@@ -731,6 +731,36 @@ fn m_says_what_it_did_and_rolls_the_status_back_when_the_server_fails() {
 }
 
 #[test]
+fn the_latest_read_toggle_waits_for_the_previous_write() {
+    let mut h = Harness::new(items(3));
+    h.open(false);
+    let first = h.app.action(Action::ToggleRead);
+    assert!(matches!(first.as_slice(), [Effect::SetStatus { status: EntryStatus::Read, .. }]));
+    assert!(h.app.action(Action::ToggleRead).is_empty());
+    assert_eq!(h.app.current().unwrap().status, EntryStatus::Unread);
+
+    h.run(first);
+    assert_eq!(h.status_calls(), [(vec![1], EntryStatus::Read), (vec![1], EntryStatus::Unread)]);
+    assert_eq!(h.fake.entries[0].status, EntryStatus::Unread);
+    assert_eq!(h.app.current().unwrap().status, EntryStatus::Unread);
+}
+
+#[test]
+fn an_older_rejected_read_toggle_leaves_the_latest_status_in_place() {
+    let mut h = Harness::new(items(3));
+    h.open(false);
+    let first = h.app.action(Action::ToggleRead);
+    assert!(h.app.action(Action::ToggleRead).is_empty());
+    h.fail_next_status = Some("The write failed".into());
+    h.run(first);
+
+    assert_eq!(h.status_calls(), [(vec![1], EntryStatus::Read), (vec![1], EntryStatus::Unread)]);
+    assert_eq!(h.fake.entries[0].status, EntryStatus::Unread);
+    assert_eq!(h.app.current().unwrap().status, EntryStatus::Unread);
+    assert_eq!(h.toast(), Some("Marked unread"));
+}
+
+#[test]
 fn f_fetches_the_full_article_once_then_switches_between_it_and_the_feeds_version() {
     let mut h = first_second();
     let content = |h: &Harness| h.app.current().unwrap().content.clone();
